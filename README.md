@@ -52,6 +52,17 @@ every queue_retry_interval seconds (60 by default). A backlog created by
 a network outage is therefore delivered automatically once OBS is
 reachable again, no new event and no service restart required.
 
+A failing event only holds back the later events of its own repository, so
+their order is kept, while the events of all other repositories continue
+to be processed. An event OBS keeps refusing (for example a 401 because of
+wrong api credentials) therefore cannot stall the whole bridge. After
+queue_max_age seconds (one day by default) of failed retries such an event
+is parked as `<name>.json.failed` in the queue directory and no longer
+retried. Once the cause is fixed it can be queued again by renaming it back:
+
+    cd /srv/obs-gitea-bridge/queue
+    for f in *.json.failed; do mv "$f" "${f%.failed}"; done
+
 Permissions
 ===========
 

@@ -32,6 +32,9 @@ my $testdir = tempdir('obs-gitea-bridge-test-XXXXXX', TMPDIR => 1, CLEANUP => 1)
 # while this flag file exists, the fake OBS answers the scmsync triggers with
 # an error to simulate an unreachable server
 my $obs_fail_flag = File::Spec->catfile($testdir, 'obs-outage');
+# while this flag file exists, the fake OBS refuses the project search with a
+# 401, an error that does not go away by retrying
+my $obs_unauth_flag = File::Spec->catfile($testdir, 'obs-unauthorized');
 
 for my $f (grep { !m{/config\.pm$} } glob("$srcdir/*.pm"), "$srcdir/gitea_obs_bridge") {
   my $base = (File::Spec->splitpath($f))[2];
@@ -101,6 +104,12 @@ sub start_fake_obs {
           } else {
             ($status, $body) = ('200 OK', "ok\n");
           }
+        } elsif (defined $req && $req =~ m{^GET \S*/search/project/id}) {
+          if (-e $obs_unauth_flag) {
+            ($status, $body) = ('401 Unauthorized', "unauthorized\n");
+          } else {
+            ($status, $body) = ('200 OK', "<collection/>\n");
+          }
         }
         print $conn "HTTP/1.0 $status\r\nContent-Type: text/xml\r\n"
                   . "Content-Length: " . length($body) . "\r\nConnection: close\r\n\r\n$body";
@@ -118,7 +127,7 @@ sub start_fake_obs {
 # (re)start fake OBS and the bridge, wait until the bridge answers requests
 my ($bridge_port, $obs_port, $queue_dir);
 sub start_bridge {
-  my ($source_delay, $logfile, $retry_interval) = @_;
+  my ($source_delay, $logfile, $retry_interval, $extra_config) = @_;
   $bridge_port ||= free_port();
   $obs_port = free_port();
   $queue_dir ||= File::Spec->catdir($testdir, 'queue');
@@ -130,6 +139,7 @@ sub start_bridge {
            . "our \$queue_dir = '$queue_dir';\n"
            . "our \$gitea_root = '" . File::Spec->catdir($testdir, 'gitea') . "';\n"
            . (defined $retry_interval ? "our \$queue_retry_interval = $retry_interval;\n" : '')
+           . ($extra_config // '')
            . "1;\n";
   close($cfg);
   push @children, [start_fake_obs($obs_port, $source_delay)];
@@ -171,6 +181,14 @@ sub push_event {
     'event' => 'push', 'ref' => 'refs/heads/main',
     'repository' => { 'full_name' => "org/$name", 'clone_url' => "http://localhost/org/$name.git",
                       'default_branch' => 'main' },
+  });
+}
+
+sub repo_delete_event {
+  my ($name) = @_;
+  return JSON::XS::encode_json({
+    'event' => 'repository', 'action' => 'deleted',
+    'repository' => { 'full_name' => "org/$name", 'clone_url' => "http://localhost/org/$name.git" },
   });
 }
 
@@ -227,7 +245,7 @@ sub wait_processed {
 
 sub pending_queue_files {
   opendir(my $dir, $queue_dir) or return ();
-  return grep { /\.json$/ } readdir($dir);
+  return grep { /^\d+(?:-\d+)*\.json$/ } readdir($dir);
 }
 
 # --- test: events delivered concurrently are each processed exactly once ---
@@ -296,5 +314,49 @@ $log = wait_processed($logfile3, 1);
 like($log, qr/^Processed: push event for \S+outage1\.git/m, 'the queued event is retried without a restart');
 like($log, qr/^Queue: retrying the \d+ pending events/m, 'the retry timer reports the retry');
 is(scalar(pending_queue_files()), 0, 'the queue drains after the recovery');
+
+# --- test: an event OBS keeps refusing does not stall the other repositories ---
+my $logfile4 = File::Spec->catfile($testdir, 'bridge4.log');
+stop_bridge();
+open($flag, '>', $obs_unauth_flag) or die "cannot create $obs_unauth_flag: $!";
+close($flag);
+ok(start_bridge(0, $logfile4, 2, "our \$autosetup_prefix = 'git';\n"), 'bridge with autosetup answers requests');
+is(post_one(repo_delete_event('gone'))->{'success'}, 1, 'the repository delete is acknowledged');
+Time::HiRes::sleep(0.5);
+like(read_log($logfile4), qr/cannot list the OBS projects of org\/gone: 401/, 'OBS refuses the repository delete');
+is(post_one(push_event('other1'))->{'success'}, 1, 'a push of another repository is acknowledged');
+is(post_one(push_event('gone'))->{'success'}, 1, 'a push of the failing repository is acknowledged');
+is(post_one(push_event('other2'))->{'success'}, 1, 'a second push of another repository is acknowledged');
+$log = wait_processed($logfile4, 2);
+like($log, qr/^Processed: push event for \S+other1\.git/m, 'the first push behind the failing event is processed');
+like($log, qr/^Processed: push event for \S+other2\.git/m, 'the second push behind the failing event is processed');
+unlike($log, qr/^Processed: push event for \S+gone\.git/m, 'the push of the failing repository does not overtake its delete');
+like($log, qr/^Queue: postponing \S+, an earlier event of org\/gone failed/m, 'the later event of the failing repository is postponed');
+is(scalar(pending_queue_files()), 2, 'only the events of the failing repository stay queued');
+
+# OBS accepts the request again: the repository catches up in order
+unlink($obs_unauth_flag) or die "cannot remove $obs_unauth_flag: $!";
+$log = wait_processed($logfile4, 4);
+like($log, qr/^Processed: repo_delete event for \S+gone\.git.*\n(?:.*\n)*Processed: push event for \S+gone\.git/m,
+     'the events of the recovered repository are processed in order');
+is(scalar(pending_queue_files()), 0, 'the queue drains after the recovery');
+
+# --- test: an event failing for too long is parked aside ---
+my $logfile5 = File::Spec->catfile($testdir, 'bridge5.log');
+stop_bridge();
+open($flag, '>', $obs_unauth_flag) or die "cannot create $obs_unauth_flag: $!";
+close($flag);
+# an event queued two hours ago, as if OBS refused it all that time
+my $stale = int(time() - 7200) . "-1-1.json";
+open(my $qfh, '>', File::Spec->catfile($queue_dir, $stale)) or die "cannot write $stale: $!";
+print $qfh repo_delete_event('stale');
+close($qfh);
+ok(start_bridge(0, $logfile5, 1, "our \$autosetup_prefix = 'git';\nour \$queue_max_age = 3600;\n"), 'bridge with a queue max age answers requests');
+my $deadline = time() + 10;
+Time::HiRes::sleep(0.2) while time() < $deadline && -e File::Spec->catfile($queue_dir, $stale);
+like(read_log($logfile5), qr/^Queue: giving up on \Q$stale\E after more than 3600 seconds/m, 'the stale event is given up');
+ok(-e File::Spec->catfile($queue_dir, "$stale.failed"), 'the stale event is parked aside for a manual requeue');
+is(scalar(pending_queue_files()), 0, 'the parked event is not retried anymore');
+unlink($obs_unauth_flag);
 
 done_testing();

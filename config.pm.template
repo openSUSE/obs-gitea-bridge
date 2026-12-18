@@ -28,6 +28,12 @@ our $obsurl        = 'http://localhost:5352';
 # webhook event or a service restart.
 # our $queue_retry_interval = 60;
 
+# Seconds a failing event keeps being retried before it is parked aside as
+# .json.failed in the queue directory (default 86400). A failing event only
+# delays the later events of its own repository, never those of others.
+# Set to 0 to retry forever.
+# our $queue_max_age = 86400;
+
 # We run on the gitea server itself, so repositories can be read directly
 # from the git object store for the _manifest lookup.
 our $gitea_root    = '/var/lib/gitea/data';

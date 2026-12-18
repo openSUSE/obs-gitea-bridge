@@ -73,6 +73,9 @@ my $orgset_scan_ttl = 3600;
 # seconds between retries of a queue backlog that could not be delivered to
 # OBS, so an outage does not need a new event or a restart to be worked off
 my $queue_retry_interval = 60;
+# seconds an event keeps being retried before it is parked aside as .failed,
+# so an event OBS refuses for good does not stay in the queue forever
+my $queue_max_age = 86400;
 eval {
   use config;
   $header = "X-SCM-BRIDGE-COOKIE: $config::shared_cookie" if $config::shared_cookie;
@@ -86,6 +89,7 @@ eval {
   @org_scan_exclude = @config::org_scan_exclude if @config::org_scan_exclude;
   $orgset_scan_ttl = $config::orgset_scan_ttl if $config::orgset_scan_ttl;
   $queue_retry_interval = $config::queue_retry_interval if $config::queue_retry_interval;
+  $queue_max_age = $config::queue_max_age if defined $config::queue_max_age;
 };
 
 # OBS api base url without a trailing /public marker, used for the
@@ -399,19 +403,36 @@ sub queue_files {
   return @files;
 }
 
+# Seconds since the event was queued, taken from the timestamp its queue file
+# name starts with.
+sub queue_file_age {
+  my ($file) = @_;
+  return 0 unless $file =~ /^(\d+)/;
+  return time() - $1;
+}
+
 # Work off the event queue. The queue directory is shared by all the preforked
 # server children, so it is processed under an exclusive lock taken in a
 # non-blocking way: a child that does not get the lock hands its event over to
-# the working process and returns. That process re-checks the queue until it
-# stays empty while holding the lock, so handed over events are picked up
-# there before the lock goes away. A failed event aborts the run and stays in
-# the queue; the periodic retry timer re-runs the queue until OBS accepts it
-# again, so a backlog survives an outage without new events or a restart.
+# the working process and returns. That process re-checks the queue until no
+# new event shows up while holding the lock, so handed over events are picked
+# up there before the lock goes away.
+#
+# Events of one repository are processed in their order of arrival, but a
+# failing event only holds back the later events of its own repository: the
+# remaining repositories keep being served, a single event OBS keeps refusing
+# must not stall the whole bridge. Failed events stay in the queue and the
+# periodic retry timer re-runs it, so a backlog survives an outage without new
+# events or a restart. An event still failing after $queue_max_age seconds
+# is parked aside as .failed so it stops being retried forever; such files can
+# be renamed back to .json to queue them again.
 sub process_queue {
   return unless -d $queue_dir;
   my $lockpath = "$queue_dir/.queue.lock";
+  my %attempted;
+  my %blocked;
   while (1) {
-    my @files = queue_files();
+    my @files = grep { !$attempted{$_} } queue_files();
     last unless @files;
     open(my $lock_fh, '>>', $lockpath) or last;
     unless (flock($lock_fh, LOCK_EX | LOCK_NB)) {
@@ -420,8 +441,9 @@ sub process_queue {
       last;
     }
     # the queue may have changed since the first look
-    @files = queue_files();
+    @files = grep { !$attempted{$_} } queue_files();
     for my $file (@files) {
+      $attempted{$file} = 1;
       my $filepath = "$queue_dir/$file";
       my $content = do { local $/; open(my $fh, '<', $filepath) or next; binmode($fh); <$fh> };
       my $batch = eval { JSON::XS::decode_json($content) };
@@ -435,6 +457,18 @@ sub process_queue {
       my $repository = ref($batch) eq 'HASH' ? $batch->{'repository'} : undef;
       my $fullname = ref($repository) eq 'HASH' ? $repository->{'full_name'} : undef;
       my $clone_url = ref($repository) eq 'HASH' ? $repository->{'clone_url'} : undef;
+      # a rename touches the projects of the old and of the new name
+      my @keys = (lc($fullname // $clone_url // ''));
+      if (defined($kind) && $kind eq 'repo_rename') {
+        my $old_fullname = GiteaEvent::old_fullname($batch);
+        push @keys, lc($old_fullname) if defined $old_fullname;
+      }
+      if (my ($key) = grep { $blocked{$_} } @keys) {
+        # keep the order of the events of a repository, retry them later
+        print "Queue: postponing $file, an earlier event of $key failed\n";
+        $blocked{$_} = 1 for @keys;
+        next;
+      }
 
       my $ok = 1;
       if (!defined($kind)) {
@@ -452,9 +486,16 @@ sub process_queue {
         print "Queue: ignoring $kind event in $file\n";
       }
       unless ($ok) {
-        print "Queue: failed to process $file, keeping it for a later retry\n";
-        close($lock_fh);
-        return;
+        if ($queue_max_age && queue_file_age($file) > $queue_max_age) {
+          print "Queue: giving up on $file after more than $queue_max_age seconds of retries, parked as $file.failed\n";
+          rename($filepath, "$filepath.failed") or print "Queue: failed to park $filepath: $!\n";
+        } else {
+          print "Queue: failed to process $file, keeping it for a later retry\n";
+        }
+        # a later event of the repository must not overtake this one, the
+        # parked event is gone for good and holds back nothing anymore
+        $blocked{$_} = 1 for -e $filepath ? @keys : ();
+        next;
       }
       unlink($filepath) or print "Queue: failed to delete $filepath: $!\n";
       print "Processed: $kind event for " . (defined($clone_url) ? $clone_url : $fullname) . " from $file\n";
